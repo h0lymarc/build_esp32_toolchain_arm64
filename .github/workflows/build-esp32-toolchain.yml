@@ -1,0 +1,549 @@
+name: Build Static Android ESP32 RISC-V toolchain (esp-rv32)
+
+# Builds ONLY the host-side executables (gcc driver, cc1, cc1plus, collect2,
+# as, ld, ar, objcopy, ...) for Android, from Espressif's gcc / binutils-gdb
+# forks. Everything target-side (newlib, libgcc, libstdc++, headers, multilibs)
+# is taken unchanged from Espressif's official x86_64 toolchain tarball, which
+# is host independent.
+#
+# First run: look at the "Discover sources and configure options" step. It
+# prints the official gcc -v "Configured with:" line, the bundled crosstool-NG
+# .config, and the gcc / binutils refs it picked. If a ref was not found, rerun
+# with the gcc_ref / binutils_ref inputs.
+#
+# esp-rv32 2601 (arduino-esp32 3.3.x) = crosstool-NG release esp-14.2.0_20260121.
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_level:
+        description: "Android API level"
+        default: "28"
+        required: true
+      toolchain_release:
+        description: "Espressif crosstool-NG release tag (esp-rv32 2601 = esp-14.2.0_20260121)"
+        default: "esp-14.2.0_20260121"
+        required: true
+      gcc_ref:
+        description: "espressif/gcc tag, branch or commit (empty = auto-detect)"
+        default: ""
+        required: false
+      binutils_ref:
+        description: "espressif/binutils-gdb tag, branch or commit (empty = auto-detect)"
+        default: ""
+        required: false
+  push:
+    tags:
+      - "esp-rv32-v*"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash   # bash -eo pipefail
+
+env:
+  GMP_VERSION: "6.3.0"
+  MPFR_VERSION: "4.2.2"
+  MPC_VERSION: "1.3.1"
+  NDK_VERSION: "29.0.14206865"
+  TARGET: "riscv32-esp-elf"
+
+jobs:
+  build-android:
+    name: Build Android (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Start with arm64 only. Add armeabi-v7a / x86_64 here once it works
+          # (see the avr-gcc workflow for their host / gmp_flags values).
+          - abi: arm64-v8a
+            host: aarch64-linux-android
+            gmp_flags: ""
+
+    steps:
+      - name: Free disk space & pick workdir
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /usr/local/share/chromium || true
+          docker image prune -af || true
+
+          if [ -d /mnt ] && [ "$(df -Pm /mnt | awk 'NR==2{print $4}')" -gt 30000 ]; then
+            WORK="/mnt/esp-work"
+          else
+            WORK="$RUNNER_TEMP/esp-work"
+          fi
+          sudo mkdir -p "$WORK"
+          sudo chown -R "$USER:$USER" "$WORK"
+          mkdir -p "$WORK/logs"
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          echo "LOGS=$WORK/logs" >> "$GITHUB_ENV"
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex texinfo gawk m4 \
+            curl xz-utils bzip2 zstd file zip git rsync python3
+
+      - name: Install NDK ${{ env.NDK_VERSION }}
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            SDKM="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)"
+          fi
+          "$SDKM" --install "ndk;${NDK_VERSION}" < <(yes)
+          test -d "$SDK/ndk/${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Prepare linker shim (64-byte TLS alignment + 16 KB pages)
+        run: |
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.api_level || '28' }}"
+          echo '__thread char avr_tls_pad[1] __attribute__((used, aligned(64)));' > "$WORK/tls64.c"
+          "$NDK_BIN/${{ matrix.host }}${API}-clang" -c -O2 "$WORK/tls64.c" -o "$WORK/tls64.o"
+          echo "EXTRA_LD=$WORK/tls64.o -Wl,-z,max-page-size=16384" >> "$GITHUB_ENV"
+          "$NDK_BIN/clang" --version | head -1
+
+      - name: Download official x86_64 Espressif toolchain (target files + reference)
+        run: |
+          exec > >(tee -a "$LOGS/official.log") 2>&1
+          REL="${{ inputs.toolchain_release || 'esp-14.2.0_20260121' }}"
+          VER="${REL#esp-}"
+          URL="https://github.com/espressif/crosstool-NG/releases/download/${REL}/riscv32-esp-elf-${VER}-x86_64-linux-gnu.tar.gz"
+          echo "Downloading $URL"
+          curl -fL --retry 5 --retry-all-errors -o "$WORK/official.tar.gz" "$URL"
+          sha256sum "$WORK/official.tar.gz"
+          mkdir -p "$WORK/official"
+          tar -xzf "$WORK/official.tar.gz" -C "$WORK/official"
+          rm -f "$WORK/official.tar.gz"
+
+          GCCBIN="$(find "$WORK/official" -maxdepth 4 -type f -name riscv32-esp-elf-gcc | head -1)"
+          test -n "$GCCBIN"
+          NATIVE="$(dirname "$(dirname "$GCCBIN")")"
+          GCCVER="$("$NATIVE/bin/riscv32-esp-elf-gcc" -dumpversion)"
+          echo "NATIVE=$NATIVE"   >> "$GITHUB_ENV"
+          echo "REL=$REL"         >> "$GITHUB_ENV"
+          echo "GCCVER=$GCCVER"   >> "$GITHUB_ENV"
+          echo "official toolchain root: $NATIVE (gcc $GCCVER)"
+          du -sh "$NATIVE"
+
+      - name: Discover sources and configure options
+        run: |
+          exec > >(tee -a "$LOGS/discover.log") 2>&1
+          export PATH="$NATIVE/bin:$PATH"
+
+          { riscv32-esp-elf-gcc -v 2>&1 || true; } | tee "$WORK/gcc-v.txt"
+          riscv32-esp-elf-as --version | head -2
+
+          CFG="$(ls "$NATIVE"/bin/*ct-ng.config 2>/dev/null | head -1 || true)"
+          echo "crosstool-NG config in tarball: ${CFG:-<none>}"
+          if [ -n "$CFG" ]; then
+            grep -nE '^CT_(GCC|BINUTILS)_(DEVEL|SRC)|_DEVEL_(URL|BRANCH|REVISION)|EXTRA_CONFIG' "$CFG" || true
+          fi
+
+          pick_ref() {
+            local key="$1" override="$2" fallback="$3" v="" k
+            if [ -n "$override" ]; then echo "$override"; return 0; fi
+            if [ -n "$CFG" ]; then
+              for k in REVISION BRANCH; do
+                v="$(grep -hE "^CT_${key}_DEVEL_${k}=" "$CFG" | head -1 | sed -E 's/^[^=]*=//; s/^"//; s/"$//' || true)"
+                [ -n "$v" ] && break
+              done
+            fi
+            echo "${v:-$fallback}"
+          }
+
+          GCC_REF="$(pick_ref GCC "${{ inputs.gcc_ref }}" "$REL")"
+          BINUTILS_REF="$(pick_ref BINUTILS "${{ inputs.binutils_ref }}" "")"
+          echo "gcc ref:      $GCC_REF"
+          echo "binutils ref: ${BINUTILS_REF:-<not found>}"
+          if [ -z "$BINUTILS_REF" ]; then
+            echo "::error::Could not detect the binutils-gdb ref. Rerun with the binutils_ref input (see the config lines printed above)."
+            exit 1
+          fi
+
+          echo "CFG=$CFG"                   >> "$GITHUB_ENV"
+          echo "GCC_REF=$GCC_REF"           >> "$GITHUB_ENV"
+          echo "BINUTILS_REF=$BINUTILS_REF" >> "$GITHUB_ENV"
+
+      - name: Fetch Espressif gcc and binutils-gdb sources
+        run: |
+          exec > >(tee -a "$LOGS/sources.log") 2>&1
+          mkdir -p "$WORK/src" "$WORK/build" "$WORK/host-libs" "$WORK/out"
+          cd "$WORK/src"
+
+          fetch_ref() {  # url ref dir
+            if git clone --depth 1 --branch "$2" "$1" "$3"; then return 0; fi
+            rm -rf "$3"
+            git init -q "$3"
+            git -C "$3" remote add origin "$1"
+            git -C "$3" fetch --depth 1 origin "$2"
+            git -C "$3" checkout -q FETCH_HEAD
+          }
+
+          fetch_ref https://github.com/espressif/gcc.git          "$GCC_REF"       gcc
+          fetch_ref https://github.com/espressif/binutils-gdb.git "$BINUTILS_REF"  binutils-gdb
+
+          curl -fL --retry 5 --retry-all-errors -O "https://ftpmirror.gnu.org/gnu/gmp/gmp-${GMP_VERSION}.tar.xz"
+          curl -fL --retry 5 --retry-all-errors -O "https://ftpmirror.gnu.org/gnu/mpfr/mpfr-${MPFR_VERSION}.tar.xz"
+          curl -fL --retry 5 --retry-all-errors -O "https://ftpmirror.gnu.org/gnu/mpc/mpc-${MPC_VERSION}.tar.gz"
+          for f in gmp-*.tar.* mpfr-*.tar.* mpc-*.tar.*; do tar -xf "$f"; done
+          rm -f *.tar.*
+          ls
+
+      - name: Cross-compile static GMP, MPFR, MPC
+        run: |
+          exec > >(tee -a "$LOGS/gmp-mpfr-mpc-${{ matrix.abi }}.log") 2>&1
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.api_level || '28' }}"
+          HOST="${{ matrix.host }}"
+          BUILD="$(gcc -dumpmachine)"
+
+          export CC="$NDK_BIN/${HOST}${API}-clang"
+          export AR="$NDK_BIN/llvm-ar"
+          export RANLIB="$NDK_BIN/llvm-ranlib"
+          export NM="$NDK_BIN/llvm-nm"
+          export STRIP="$NDK_BIN/llvm-strip"
+          export CFLAGS="-O2 -std=gnu17"
+
+          mkdir -p "$WORK/build/gmp" && cd "$WORK/build/gmp"
+          "$WORK/src/gmp-${GMP_VERSION}/configure" \
+            --build="$BUILD" --host="$HOST" --prefix="$WORK/host-libs" \
+            --disable-shared --enable-static ${{ matrix.gmp_flags }}
+          make -j"$(nproc)" && make install
+
+          mkdir -p "$WORK/build/mpfr" && cd "$WORK/build/mpfr"
+          "$WORK/src/mpfr-${MPFR_VERSION}/configure" \
+            --build="$BUILD" --host="$HOST" --prefix="$WORK/host-libs" \
+            --with-gmp="$WORK/host-libs" --disable-shared --enable-static
+          make -j"$(nproc)" && make install
+
+          mkdir -p "$WORK/build/mpc" && cd "$WORK/build/mpc"
+          "$WORK/src/mpc-${MPC_VERSION}/configure" \
+            --build="$BUILD" --host="$HOST" --prefix="$WORK/host-libs" \
+            --with-gmp="$WORK/host-libs" --with-mpfr="$WORK/host-libs" \
+            --disable-shared --enable-static
+          make -j"$(nproc)" && make install
+
+          rm -rf "$WORK/build/gmp" "$WORK/build/mpfr" "$WORK/build/mpc"
+
+      - name: Cross-compile static riscv32-esp-elf binutils
+        run: |
+          exec > >(tee -a "$LOGS/binutils-${{ matrix.abi }}.log") 2>&1
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.api_level || '28' }}"
+          HOST="${{ matrix.host }}"
+          BUILD="$(gcc -dumpmachine)"
+
+          # posix_spawn / qsort_r are hidden in NDK headers below API 28 but exist
+          # in the static libc.a, so configure's probes wrongly succeed.
+          export ac_cv_func_posix_spawn=no ac_cv_func_posix_spawnp=no ac_cv_func_qsort_r=no
+
+          # Extra binutils options Espressif used (only simple --enable/--with flags).
+          BU_EXTRA=()
+          if [ -n "$CFG" ]; then
+            raw="$(grep -hE '^CT_BINUTILS_EXTRA_CONFIG_ARRAY=' "$CFG" | sed -E 's/^[^=]*=//; s/^"//; s/"$//' || true)"
+            for a in $raw; do
+              case "$a" in
+                --with-sysroot*|--with-build-sysroot*) ;;
+                --enable-*|--disable-*|--with-*|--without-*) BU_EXTRA+=("$a") ;;
+              esac
+            done
+          fi
+          echo "binutils extra options from crosstool-NG: ${BU_EXTRA[*]:-<none>}"
+
+          mkdir -p "$WORK/build/binutils" && cd "$WORK/build/binutils"
+          "$WORK/src/binutils-gdb/configure" \
+            --build="$BUILD" --host="$HOST" --target="$TARGET" \
+            --prefix="$WORK/out/rv32" \
+            "${BU_EXTRA[@]}" \
+            --disable-shared --enable-static \
+            --disable-nls --disable-werror --disable-gdb --disable-sim \
+            --disable-gold --disable-gprofng --disable-plugins --without-zstd \
+            CC_FOR_BUILD=gcc CXX_FOR_BUILD=g++ \
+            CFLAGS_FOR_BUILD="-O2" CXXFLAGS_FOR_BUILD="-O2" LDFLAGS_FOR_BUILD="" \
+            CC="$NDK_BIN/${HOST}${API}-clang" \
+            CXX="$NDK_BIN/${HOST}${API}-clang++" \
+            AR="$NDK_BIN/llvm-ar" RANLIB="$NDK_BIN/llvm-ranlib" \
+            NM="$NDK_BIN/llvm-nm" STRIP="$NDK_BIN/llvm-strip" \
+            CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-static $EXTRA_LD"
+          make -j"$(nproc)" configure-host
+
+          if [ -f libctf/config.h ]; then
+            sed -i -E 's|^#define HAVE_QSORT_R 1|/* & disabled */|' libctf/config.h
+            grep -n "QSORT_R" libctf/config.h || true
+          fi
+          if [ -f libiberty/config.h ]; then
+            sed -i -E 's|^#define HAVE_POSIX_SPAWNP? 1|/* & disabled */|' libiberty/config.h
+            grep -n "POSIX_SPAWN" libiberty/config.h || true
+          fi
+
+          LDF="-all-static $EXTRA_LD"
+          make -j"$(nproc)" LDFLAGS="$LDF" LDFLAGS_FOR_BUILD="" \
+            || make -j1 LDFLAGS="$LDF" LDFLAGS_FOR_BUILD=""
+          make install LDFLAGS="$LDF" LDFLAGS_FOR_BUILD=""
+          rm -rf "$WORK/build/binutils"
+
+      - name: Cross-compile static riscv32-esp-elf gcc (host tools only)
+        run: |
+          exec > >(tee -a "$LOGS/gcc-${{ matrix.abi }}.log") 2>&1
+          # Official x86_64 tools on PATH: configure needs a runnable target as/ld,
+          # and they are used for the *_FOR_TARGET tools below.
+          export PATH="$NATIVE/bin:$PATH"
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.api_level || '28' }}"
+          HOST="${{ matrix.host }}"
+          BUILD="$(gcc -dumpmachine)"
+
+          export ac_cv_func_posix_spawn=no ac_cv_func_posix_spawnp=no ac_cv_func_qsort_r=no
+
+          # Reuse Espressif's own configure line (multilib generator, newlib,
+          # pkgversion, ...) so the driver specs match the official target
+          # libraries. Drop only host / path specific options.
+          conf="$(sed -n 's/^Configured with: //p' "$WORK/gcc-v.txt" | head -1)"
+          test -n "$conf"
+          mapfile -t ARGS < <(printf '%s\n' "$conf" | xargs -n1)
+          KEEP=()
+          for a in "${ARGS[@]:1}"; do
+            case "$a" in
+              --build=*|--host=*|--target=*|--prefix=*) continue ;;
+              --with-gmp=*|--with-mpfr=*|--with-mpc=*|--with-isl=*) continue ;;
+              --with-sysroot=*|--with-build-sysroot=*|--with-local-prefix=*) continue ;;
+              --with-libexpat-prefix=*|--with-libiconv-prefix=*|--with-host-libstdcxx=*) continue ;;
+              --with-stage1-ldflags=*|--with-boot-ldflags=*|--with-system-zlib) continue ;;
+              --with-zstd|--with-zstd=*|--with-as=*|--with-ld=*) continue ;;
+              --enable-plugin|--enable-shared|--enable-host-shared) continue ;;
+              --enable-bootstrap|--disable-bootstrap|--disable-nls|--enable-nls) continue ;;
+            esac
+            KEEP+=("$a")
+          done
+          echo "kept official configure options:"
+          printf '  %s\n' "${KEEP[@]}"
+
+          mkdir -p "$WORK/build/gcc" && cd "$WORK/build/gcc"
+          "$WORK/src/gcc/configure" \
+            --build="$BUILD" --host="$HOST" --target="$TARGET" \
+            --prefix="$WORK/out/rv32" \
+            "${KEEP[@]}" \
+            --disable-plugin --disable-shared --disable-nls \
+            --without-isl --without-zstd \
+            --with-gmp="$WORK/host-libs" \
+            --with-mpfr="$WORK/host-libs" \
+            --with-mpc="$WORK/host-libs" \
+            CC_FOR_BUILD=gcc CXX_FOR_BUILD=g++ \
+            CFLAGS_FOR_BUILD="-O2" CXXFLAGS_FOR_BUILD="-O2" LDFLAGS_FOR_BUILD="" \
+            CC="$NDK_BIN/${HOST}${API}-clang" \
+            CXX="$NDK_BIN/${HOST}${API}-clang++" \
+            AR="$NDK_BIN/llvm-ar" RANLIB="$NDK_BIN/llvm-ranlib" \
+            NM="$NDK_BIN/llvm-nm" STRIP="$NDK_BIN/llvm-strip" \
+            CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-static -static-libstdc++ $EXTRA_LD" \
+            AR_FOR_TARGET=riscv32-esp-elf-ar AS_FOR_TARGET=riscv32-esp-elf-as \
+            LD_FOR_TARGET=riscv32-esp-elf-ld NM_FOR_TARGET=riscv32-esp-elf-nm \
+            RANLIB_FOR_TARGET=riscv32-esp-elf-ranlib STRIP_FOR_TARGET=riscv32-esp-elf-strip \
+            CC_FOR_TARGET=riscv32-esp-elf-gcc CXX_FOR_TARGET=riscv32-esp-elf-g++
+
+          # GCC has its own libiberty: apply the same posix_spawn fix
+          make configure-libiberty
+          if [ -f libiberty/config.h ]; then
+            sed -i -E 's|^#define HAVE_POSIX_SPAWNP? 1|/* & disabled */|' libiberty/config.h
+            grep -n "POSIX_SPAWN" libiberty/config.h || true
+          fi
+
+          # Host tools only: no target libraries (those come from the official tarball)
+          make -j"$(nproc)" all-gcc || make -j1 all-gcc
+          make install-gcc
+          rm -rf "$WORK/build/gcc"
+
+      - name: Merge Android tools with official target files, slim & strip
+        run: |
+          exec > >(tee -a "$LOGS/merge-${{ matrix.abi }}.log") 2>&1
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          OUT="$WORK/out/rv32"
+          FINAL="$WORK/final/riscv32-esp-elf"
+          rm -rf "$WORK/final"; mkdir -p "$FINAL"
+
+          # 1) target-side data from the official tarball (no x86_64 executables)
+          rsync -a \
+            --exclude='/bin/' --exclude='/libexec/' --exclude='/share/' \
+            --exclude='/riscv32-esp-elf/bin/' \
+            --exclude='/lib/gcc/riscv32-esp-elf/*/plugin/' \
+            --exclude='/lib/gcc/riscv32-esp-elf/*/install-tools/' \
+            "$NATIVE/" "$FINAL/"
+          # drop host shared libs / plugins that sit directly in lib/
+          if [ -d "$FINAL/lib" ]; then
+            find "$FINAL/lib" -maxdepth 1 \( -type f -o -type l \) -delete
+            rm -rf "$FINAL/lib/bfd-plugins"
+          fi
+
+          # 2) Android executables
+          mkdir -p "$FINAL/bin" "$FINAL/libexec" "$FINAL/riscv32-esp-elf/bin"
+          cp -a "$OUT/bin/." "$FINAL/bin/"
+          cp -a "$OUT/libexec/gcc" "$FINAL/libexec/"
+          [ -d "$OUT/riscv32-esp-elf/bin" ] && cp -a "$OUT/riscv32-esp-elf/bin/." "$FINAL/riscv32-esp-elf/bin/"
+          rm -rf "$FINAL"/libexec/gcc/riscv32-esp-elf/*/plugin \
+                 "$FINAL"/libexec/gcc/riscv32-esp-elf/*/install-tools
+
+          # 3) strip
+          find "$FINAL/bin" "$FINAL/riscv32-esp-elf/bin" "$FINAL/libexec" \
+            -type f -executable -exec "$NDK_BIN/llvm-strip" --strip-unneeded {} + 2>/dev/null || true
+
+          echo "files: $(find "$FINAL" -type f | wc -l)"; du -sh "$FINAL"
+          echo "--- top level sizes"; du -sh "$FINAL"/* | sort -h
+          echo "--- multilib dirs (target libraries)"
+          du -sh "$FINAL"/riscv32-esp-elf/lib/*/ 2>/dev/null | sort -h | tail -40 || true
+          file "$FINAL/bin/riscv32-esp-elf-gcc" "$FINAL/bin/riscv32-esp-elf-ld" \
+               "$FINAL"/libexec/gcc/riscv32-esp-elf/*/cc1plus
+          "$NDK_BIN/llvm-readelf" -lW "$FINAL/bin/riscv32-esp-elf-gcc" | grep -E "LOAD|TLS" || true
+
+      - name: Smoke test under qemu-user (non-fatal)
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y qemu-user-static
+          FINAL="$WORK/final/riscv32-esp-elf"
+          Q=qemu-aarch64-static
+          for t in gcc as ld objcopy; do
+            "$Q" "$FINAL/bin/riscv32-esp-elf-$t" --version | head -1
+          done
+          printf 'int add(int a,int b){return a+b;}\n' > "$WORK/t.c"
+          # the driver runs cc1/as through binfmt, which needs the qemu handler registered
+          "$Q" "$FINAL/bin/riscv32-esp-elf-gcc" -march=rv32imc_zicsr_zifencei -mabi=ilp32 -Os \
+            -c "$WORK/t.c" -o "$WORK/t.o"
+          "$Q" "$FINAL/bin/riscv32-esp-elf-objdump" -d "$WORK/t.o" || file "$WORK/t.o"
+
+      - name: Package (full toolchain, jniLibs, sysroot)
+        run: |
+          exec > >(tee -a "$LOGS/package-${{ matrix.abi }}.log") 2>&1
+          FINAL="$WORK/final/riscv32-esp-elf"
+          ABI="${{ matrix.abi }}"
+
+          # 1) full toolchain (links dereferenced)
+          tar -h --hard-dereference -cf - -C "$WORK/final" riscv32-esp-elf \
+            | xz -T0 -6 > "$WORK/esp-rv32-${GCCVER}-android-${ABI}.tar.xz"
+
+          # 2) executables as lib*.so for app/src/main/jniLibs/<abi>/
+          PKG="$WORK/pkg/jniLibs/$ABI"; mkdir -p "$PKG"
+          pick() { for c in "$@"; do [ -f "$c" ] && { echo "$c"; return 0; }; done; \
+                   echo "::error::none of these exist: $*" >&2; return 1; }
+          put()  { cp -L "$(pick "${@:2}")" "$PKG/$1" && chmod 755 "$PKG/$1"; }
+          opt()  { if pick "${@:2}" >/dev/null 2>&1; then put "$@"; else echo "optional, missing: $1"; fi; }
+          B="$FINAL/bin/riscv32-esp-elf"
+
+          put librv32-gcc.so     "$B-gcc"
+          put librv32-gxx.so     "$B-g++"
+          put librv32-ar.so      "$B-ar"
+          put librv32-ranlib.so  "$B-ranlib"
+          put librv32-objcopy.so "$B-objcopy"
+          put librv32-size.so    "$B-size"
+          put librv32-nm.so      "$B-nm"
+          opt librv32-objdump.so "$B-objdump"
+          opt librv32-strip.so   "$B-strip"
+          put librv32-as.so      "$B-as" "$FINAL/riscv32-esp-elf/bin/as"
+          put librv32-ld.so      "$B-ld" "$FINAL/riscv32-esp-elf/bin/ld.bfd" "$FINAL/riscv32-esp-elf/bin/ld"
+          put librv32-cc1.so      $FINAL/libexec/gcc/riscv32-esp-elf/*/cc1
+          put librv32-cc1plus.so  $FINAL/libexec/gcc/riscv32-esp-elf/*/cc1plus
+          put librv32-collect2.so $FINAL/libexec/gcc/riscv32-esp-elf/*/collect2
+          opt librv32-lto1.so        $FINAL/libexec/gcc/riscv32-esp-elf/*/lto1
+          opt librv32-lto-wrapper.so $FINAL/libexec/gcc/riscv32-esp-elf/*/lto-wrapper
+
+          ls -lh "$PKG"
+          tar -cJf "$WORK/esp-rv32-${GCCVER}-jnilibs-${ABI}.tar.xz" -C "$WORK/pkg" jniLibs
+
+          # 3) data-only sysroot (headers, libc, libstdc++, libgcc, multilibs) - same for all ABIs
+          if [ "$ABI" = "arm64-v8a" ]; then
+            SYS="$WORK/sysroot"; rm -rf "$SYS"; mkdir -p "$SYS"
+            rsync -a --exclude='/bin/' --exclude='/libexec/' --exclude='/riscv32-esp-elf/bin/' "$FINAL/" "$SYS/"
+            (cd "$SYS" && zip -qr "$WORK/esp-rv32-${GCCVER}-sysroot.zip" .)
+          fi
+          ls -lh "$WORK"/*.tar.xz "$WORK"/*.zip 2>/dev/null || true
+
+      - name: Upload full toolchain artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.WORK }}/esp-rv32-*-android-${{ matrix.abi }}.tar.xz
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload jniLibs artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.WORK }}/esp-rv32-*-jnilibs-${{ matrix.abi }}.tar.xz
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload sysroot artifact
+        if: matrix.abi == 'arm64-v8a'
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.WORK }}/esp-rv32-*-sysroot.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Verify Play Store compatibility (alignment)
+        run: |
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ABI="${{ matrix.abi }}"
+          rc=0
+          for f in "$WORK/pkg/jniLibs/$ABI"/*.so; do
+            "$NDK_BIN/llvm-readelf" -lW "$f" | gawk -v f="$(basename "$f")" -v abi="$ABI" '
+              $1=="LOAD" && abi!="armeabi-v7a" && strtonum($NF) < 16384 {
+                printf "::error::%s LOAD align %s < 0x4000 (16 KB)\n", f, $NF; bad=1 }
+              $1=="TLS" && abi=="arm64-v8a" && strtonum($NF) < 64 {
+                printf "::error::%s TLS align %s < 0x40 (Bionic arm64)\n", f, $NF; bad=1 }
+              END { exit bad }' || rc=1
+          done
+          [ "$rc" = 0 ] && echo "All jniLibs binaries pass the alignment checks."
+          exit "$rc"
+
+      - name: Collect errors
+        if: failure()
+        run: |
+          set +o pipefail
+          {
+            echo "## First errors (${{ matrix.abi }})"
+            echo '```'
+            grep -rhE -B2 -A6 -m3 "error:|fatal error|undefined reference|\*\*\* \[|::error::" "$LOGS" | head -80
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+          (cd "$WORK/build" 2>/dev/null && find . -name config.log -print0 | tar --null -T - -czf "$LOGS/config-logs.tgz") || true
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-esp-rv32-${{ matrix.abi }}
+          path: ${{ env.WORK }}/logs
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish GitHub Release
+    needs: build-android
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built toolchains
+        uses: actions/download-artifact@v8
+        with:
+          pattern: esp-rv32-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh dist
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "esp-rv32 ${GITHUB_REF_NAME} (Android)" \
+            --generate-notes
