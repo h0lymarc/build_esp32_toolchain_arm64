@@ -267,7 +267,7 @@ jobs:
             raw="$(grep -hE '^CT_BINUTILS_EXTRA_CONFIG_ARRAY=' "$CFG" | sed -E 's/^[^=]*=//; s/^"//; s/"$//' || true)"
             for a in $raw; do
               case "$a" in
-                --with-sysroot*|--with-build-sysroot*) ;;
+                --with-sysroot*|--with-build-sysroot*|*/builds/*) ;;
                 --enable-*|--disable-*|--with-*|--without-*) BU_EXTRA+=("$a") ;;
               esac
             done
@@ -328,14 +328,21 @@ jobs:
           KEEP=()
           for a in "${ARGS[@]:1}"; do
             case "$a" in
-              --build=*|--host=*|--target=*|--prefix=*) continue ;;
+              --build=*|--host=*|--target=*|--prefix=*|--exec-prefix=*) continue ;;
+              --bindir=*|--sbindir=*|--libexecdir=*|--sysconfdir=*|--sharedstatedir=*) continue ;;
+              --localstatedir=*|--runstatedir=*|--libdir=*|--includedir=*|--oldincludedir=*) continue ;;
+              --datarootdir=*|--datadir=*|--infodir=*|--localedir=*|--mandir=*) continue ;;
+              --docdir=*|--htmldir=*|--dvidir=*|--pdfdir=*|--psdir=*) continue ;;
               --with-gmp=*|--with-mpfr=*|--with-mpc=*|--with-isl=*) continue ;;
               --with-sysroot=*|--with-build-sysroot=*|--with-local-prefix=*) continue ;;
               --with-libexpat-prefix=*|--with-libiconv-prefix=*|--with-host-libstdcxx=*) continue ;;
+              --with-gxx-include-dir=*|--with-gxx-libcxx-include-dir=*) continue ;;
+              --with-native-system-header-dir=*|--with-build-time-tools=*|--with-toolexeclibdir=*) continue ;;
               --with-stage1-ldflags=*|--with-boot-ldflags=*|--with-system-zlib) continue ;;
               --with-zstd|--with-zstd=*|--with-as=*|--with-ld=*) continue ;;
               --enable-plugin|--enable-shared|--enable-host-shared) continue ;;
               --enable-bootstrap|--disable-bootstrap|--disable-nls|--enable-nls) continue ;;
+              */builds/*) continue ;;
             esac
             KEEP+=("$a")
           done
@@ -345,8 +352,9 @@ jobs:
           mkdir -p "$WORK/build/gcc" && cd "$WORK/build/gcc"
           "$WORK/src/gcc/configure" \
             --build="$BUILD" --host="$HOST" --target="$TARGET" \
-            --prefix="$WORK/out/rv32" \
             "${KEEP[@]}" \
+            --prefix="$WORK/out/rv32" \
+            --exec-prefix="$WORK/out/rv32" \
             --disable-plugin --disable-shared --disable-nls \
             --without-isl --without-zstd \
             --with-gmp="$WORK/host-libs" \
