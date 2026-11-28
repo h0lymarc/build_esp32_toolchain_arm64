@@ -163,10 +163,24 @@ jobs:
 
           GCC_REF="$(pick_ref GCC "${{ inputs.gcc_ref }}" "$REL")"
           BINUTILS_REF="$(pick_ref BINUTILS "${{ inputs.binutils_ref }}" "")"
+
+          # Espressif tags binutils-gdb with the same date as the crosstool-NG
+          # release (esp-14.2.0_YYYYMMDD <-> esp-2.NN.N_YYYYMMDD). If the tarball
+          # has no usable config, find that tag in the remote repository.
+          if [ -z "$BINUTILS_REF" ]; then
+            DATE="${REL##*_}"
+            echo "No binutils ref in the config; looking for an espressif/binutils-gdb tag dated $DATE"
+            BINUTILS_REF="$(git ls-remote --tags https://github.com/espressif/binutils-gdb.git "refs/tags/esp-2.*_${DATE}" \
+              | sed -E 's#.*refs/tags/##; s#\^\{\}$##' | sort -uV | tail -1 || true)"
+          fi
+
           echo "gcc ref:      $GCC_REF"
           echo "binutils ref: ${BINUTILS_REF:-<not found>}"
           if [ -z "$BINUTILS_REF" ]; then
-            echo "::error::Could not detect the binutils-gdb ref. Rerun with the binutils_ref input (see the config lines printed above)."
+            echo "Tags that look like esp-2.*:"
+            git ls-remote --tags https://github.com/espressif/binutils-gdb.git 'refs/tags/esp-2.*' \
+              | sed -E 's#.*refs/tags/##' | sort -uV | tail -20 || true
+            echo "::error::Could not detect the binutils-gdb ref. Rerun with the binutils_ref input (pick a tag from the list above)."
             exit 1
           fi
 
